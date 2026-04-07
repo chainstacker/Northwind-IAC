@@ -1,0 +1,10 @@
+# Terragrunt downloads modules here; often contains nested .git (embedded repo warning)
+**/.terragrunt-cache/
+
+# Terraform plugin cache and local backend state
+**/.terraform/
+*.tfstate
+*.tfstate.*
+
+# Local secrets (never commit)
+credential.txt

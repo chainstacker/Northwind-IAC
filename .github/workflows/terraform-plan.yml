@@ -1,0 +1,54 @@
+name: Terragrunt plan
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: terragrunt-plan-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  TF_IN_AUTOMATION: true
+  # Common ancestor of all Terragrunt units (adjust if you add stacks outside northwind)
+  TERRAGRUNT_WORKING_DIR: aws/us-east-1/prod/northwind
+  AWS_REGION: us-east-2
+
+jobs:
+  plan:
+    name: run-all plan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - name: Install Terragrunt
+        env:
+          TG_VERSION: "0.69.13"
+        run: |
+          curl -fsSL -o /tmp/terragrunt "https://github.com/gruntwork-io/terragrunt/releases/download/v${TG_VERSION}/terragrunt_linux_amd64"
+          sudo install -m 0755 /tmp/terragrunt /usr/local/bin/terragrunt
+          terragrunt --version
+
+      - name: Terragrunt run-all plan
+        working-directory: ${{ env.TERRAGRUNT_WORKING_DIR }}
+        run: |
+          terragrunt run-all plan --terragrunt-non-interactive

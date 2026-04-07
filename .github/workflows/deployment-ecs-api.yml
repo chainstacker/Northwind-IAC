@@ -1,0 +1,188 @@
+name: Deploy Northwind APIs to ECR / ECS
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "services/payment-api/**"
+      - "services/user-api/**"
+      - "libs/**"
+  workflow_dispatch:
+    inputs:
+      service:
+        description: "Which service to build and deploy"
+        required: true
+        default: both
+        type: choice
+        options:
+          - payment-api
+          - user-api
+          - both
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: northwind-prod-image-repository
+  ECS_CLUSTER: Northwind-production-ecs-cluster
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  changes:
+    name: Detect services to deploy
+    runs-on: ubuntu-latest
+    outputs:
+      payment-api: ${{ steps.out.outputs.payment-api }}
+      user-api: ${{ steps.out.outputs.user-api }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Path filter (push only)
+        uses: dorny/paths-filter@v3
+        id: filter
+        if: github.event_name == 'push'
+        with:
+          filters: |
+            payment-api:
+              - 'services/payment-api/**'
+              - 'libs/**'
+            user-api:
+              - 'services/user-api/**'
+              - 'libs/**'
+
+      - name: Set deploy flags
+        id: out
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            case "${{ github.event.inputs.service }}" in
+              payment-api)
+                echo "payment-api=true" >> "$GITHUB_OUTPUT"
+                echo "user-api=false" >> "$GITHUB_OUTPUT"
+                ;;
+              user-api)
+                echo "payment-api=false" >> "$GITHUB_OUTPUT"
+                echo "user-api=true" >> "$GITHUB_OUTPUT"
+                ;;
+              both)
+                echo "payment-api=true" >> "$GITHUB_OUTPUT"
+                echo "user-api=true" >> "$GITHUB_OUTPUT"
+                ;;
+            esac
+          else
+            echo "payment-api=${{ steps.filter.outputs.payment-api }}" >> "$GITHUB_OUTPUT"
+            echo "user-api=${{ steps.filter.outputs.user-api }}" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy:
+    name: Build & deploy ${{ matrix.service }}
+    needs: [changes]
+    if: |
+      needs.changes.result == 'success' &&
+      (
+        (matrix.service == 'payment-api' && needs.changes.outputs.payment-api == 'true') ||
+        (matrix.service == 'user-api' && needs.changes.outputs.user-api == 'true')
+      )
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: payment-api
+            dockerfile: services/payment-api/Dockerfile
+          - service: user-api
+            dockerfile: services/user-api/Dockerfile
+    env:
+      SERVICE_NAME: ${{ matrix.service }}
+      ECS_SERVICE: ${{ matrix.service }}
+      CONTAINER_NAME: ${{ matrix.service }}
+      DOCKERFILE_PATH: ${{ matrix.dockerfile }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: github-actions-${{ matrix.service }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Generate image tags
+        id: tags
+        run: |
+          SHORT_SHA=$(echo ${{ github.sha }} | cut -c1-7)
+          TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+          echo "sha_tag=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "timestamp_tag=${TIMESTAMP}" >> "$GITHUB_OUTPUT"
+          echo "build_tag=${{ env.SERVICE_NAME }}-${SHORT_SHA}-${TIMESTAMP}" >> "$GITHUB_OUTPUT"
+          echo "service_latest=${{ env.SERVICE_NAME }}-latest" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ${{ env.DOCKERFILE_PATH }}
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tags.outputs.service_latest }}
+            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tags.outputs.build_tag }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+      - name: Update ECS service (new task definition)
+        env:
+          NEW_IMAGE: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tags.outputs.service_latest }}
+        run: |
+          set -euo pipefail
+          TASK_DEFINITION=$(aws ecs describe-services \
+            --cluster "${{ env.ECS_CLUSTER }}" \
+            --services "${{ env.ECS_SERVICE }}" \
+            --query 'services[0].taskDefinition' \
+            --output text)
+
+          echo "Current task definition: $TASK_DEFINITION"
+
+          aws ecs describe-task-definition \
+            --task-definition "$TASK_DEFINITION" \
+            --query 'taskDefinition' > task-definition.json
+
+          echo "New image: $NEW_IMAGE"
+
+          jq \
+            --arg IMAGE "$NEW_IMAGE" \
+            --arg NAME "${{ env.CONTAINER_NAME }}" \
+            '.containerDefinitions |= map(if .name == $NAME then .image = $IMAGE else . end)' \
+            task-definition.json > updated-task-definition.json
+
+          jq \
+            'del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
+            updated-task-definition.json > final-task-definition.json
+
+          NEW_TASK_DEF=$(aws ecs register-task-definition \
+            --cli-input-json file://final-task-definition.json \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          echo "Registered: $NEW_TASK_DEF"
+
+          aws ecs update-service \
+            --cluster "${{ env.ECS_CLUSTER }}" \
+            --service "${{ env.ECS_SERVICE }}" \
+            --task-definition "$NEW_TASK_DEF" \
+            --force-new-deployment
+
+      - name: Deployment summary
+        run: |
+          echo "Service: ${{ env.SERVICE_NAME }}"
+          echo "ECS: ${{ env.ECS_CLUSTER }} / ${{ env.ECS_SERVICE }}"
+          echo "Image: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tags.outputs.service_latest }}"
